@@ -4,10 +4,9 @@
   "compatibility_date": "2026-06-11",
   "compatibility_flags": ["nodejs_compat"],
   "main": "src/server.ts",
-  // The URL MCP clients connect to. Update this to the deployed Worker URL
-  // before connecting ChatGPT.
+  // Public MCP endpoint for the deployed Worker.
   "vars": {
-    "MCP_RESOURCE": "http://localhost:5173/mcp"
+    "MCP_RESOURCE": "https://mcp-worker-authenticated.roblox-scp-foundationforever.workers.dev/mcp"
   },
   "assets": {
     "not_found_handling": "single-page-application",
