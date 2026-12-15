@@ -106,10 +106,6 @@ small{color:#555;overflow-wrap:anywhere}
 </main></body></html>`;
 
   const headers = securityHeaders(new Headers());
-  headers.append(
-    "Set-Cookie",
-    `mcp_auth_nonce=${nonce}; HttpOnly; Secure; SameSite=Lax; Path=/authorize; Max-Age=600`
-  );
   return new Response(html, { headers: { ...Object.fromEntries(headers), "content-type": "text/html; charset=utf-8" } });
 });
 
@@ -128,17 +124,9 @@ app.post("/authorize", async (c) => {
   const form = await c.req.formData();
   const nonce = form.get("nonce");
   const password = form.get("password");
-  const cookie = c.req.header("Cookie") || "";
-  const cookieNonce = cookie
-    .split(";")
-    .map((part) => part.trim())
-    .find((part) => part.startsWith("mcp_auth_nonce="))
-    ?.slice("mcp_auth_nonce=".length);
-
   if (
     typeof nonce !== "string" ||
     !/^[0-9a-f-]{36}$/i.test(nonce) ||
-    cookieNonce !== nonce ||
     typeof password !== "string" ||
     password.length < 1 ||
     password.length > 256
@@ -179,7 +167,6 @@ app.post("/authorize", async (c) => {
   });
 
   const headers = new Headers({ Location: redirectTo });
-  headers.append("Set-Cookie", "mcp_auth_nonce=; HttpOnly; Secure; SameSite=Lax; Path=/authorize; Max-Age=0");
   headers.set("Cache-Control", "no-store");
   return new Response(null, { status: 302, headers });
 });
