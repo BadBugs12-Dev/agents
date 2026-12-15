@@ -5,11 +5,7 @@ import { z } from "zod";
 import { OAuthProvider } from "@cloudflare/workers-oauth-provider";
 import { AuthHandler } from "./auth-handler";
 
-interface AppEnv extends Env {
-  ANTHROPIC_API_KEY: string;
-  BRIDGE_PASSWORD: string;
-  ANTHROPIC_MODEL?: string;
-}
+interface AppEnv extends Env {}
 
 function createServer() {
   const server = new McpServer({
@@ -46,7 +42,7 @@ function createServer() {
             "anthropic-version": "2023-06-01"
           },
           body: JSON.stringify({
-            model: appEnv.ANTHROPIC_MODEL || "claude-sonnet-5-5",
+            model: appEnv.ANTHROPIC_MODEL || "claude-sonnet-5",
             max_tokens: 3072,
             system:
               "You are Claude, answering a question relayed from a user through an MCP connection. Answer the question directly and honestly. Do not claim to be ChatGPT. If uncertain, say so. The user wants your actual answer, not a summary of what another assistant might say.",
