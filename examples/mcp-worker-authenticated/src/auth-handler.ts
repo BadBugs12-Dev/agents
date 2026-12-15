@@ -6,222 +6,187 @@ import { Hono } from "hono";
 
 interface Env {
   OAUTH_PROVIDER: OAuthHelpers;
+  OAUTH_KV: KVNamespace;
+  BRIDGE_PASSWORD: string;
 }
 
 const app = new Hono<{ Bindings: Env }>();
 
-/**
- * GET /authorize - OAuth authorization endpoint
- *
- * This endpoint is called when an MCP client wants to authorize.
- * In a full implementation, this would:
- * 1. Parse the OAuth request
- * 2. Check if the client is already approved (via cookie)
- * 3. Show an approval dialog or redirect to external OAuth provider
- */
-app.get("/authorize", async (c) => {
-  const oauthReqInfo: AuthRequest = await c.env.OAUTH_PROVIDER.parseAuthRequest(
-    c.req.raw
-  );
-  const clientInfo = await c.env.OAUTH_PROVIDER.lookupClient(
-    oauthReqInfo.clientId
-  );
+function escapeHtml(value: string): string {
+  return value.replace(/[&<>"']/g, (character) => {
+    const entities: Record<string, string> = {
+      "&": "&amp;",
+      "<": "&lt;",
+      ">": "&gt;",
+      '"': "&quot;",
+      "'": "&#39;"
+    };
+    return entities[character] || character;
+  });
+}
 
-  if (!clientInfo) {
-    return c.text("Invalid client_id", 400);
+async function constantTimeEqual(left: string, right: string): Promise<boolean> {
+  const encoder = new TextEncoder();
+  const [leftHash, rightHash] = await Promise.all([
+    crypto.subtle.digest("SHA-256", encoder.encode(left)),
+    crypto.subtle.digest("SHA-256", encoder.encode(right))
+  ]);
+  const a = new Uint8Array(leftHash);
+  const b = new Uint8Array(rightHash);
+  let difference = 0;
+  for (let index = 0; index < a.length; index++) {
+    difference |= a[index] ^ b[index];
   }
+  return difference === 0;
+}
 
-  // For this demo, we'll show a simple HTML approval page
-  // In a real implementation, you might:
-  // - Check cookies to see if this client was previously approved
-  // - Redirect to an external OAuth provider (GitHub, Google, etc.)
-  // - Show a custom approval UI
-  const approvalPage = `
-    <!DOCTYPE html>
-    <html>
-      <head>
-        <meta charset="UTF-8">
-        <meta name="viewport" content="width=device-width, initial-scale=1.0">
-        <title>Authorize ${clientInfo.clientName || "MCP Client"}</title>
-        <style>
-          body {
-            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-            max-width: 600px;
-            margin: 50px auto;
-            padding: 20px;
-            line-height: 1.6;
-          }
-          .card {
-            border: 1px solid #ddd;
-            border-radius: 8px;
-            padding: 30px;
-            box-shadow: 0 2px 8px rgba(0,0,0,0.1);
-          }
-          h1 { margin-top: 0; }
-          .client-info {
-            background: #f5f5f5;
-            padding: 15px;
-            border-radius: 4px;
-            margin: 20px 0;
-          }
-          .actions {
-            display: flex;
-            gap: 10px;
-            margin-top: 20px;
-          }
-          button {
-            padding: 10px 20px;
-            border: none;
-            border-radius: 4px;
-            cursor: pointer;
-            font-size: 16px;
-          }
-          .approve {
-            background: #0070f3;
-            color: white;
-            flex: 1;
-          }
-          .deny {
-            background: #eee;
-            color: #333;
-          }
-        </style>
-      </head>
-      <body>
-        <div class="card">
-          <h1>Authorization Request</h1>
-          <p><strong>${clientInfo.clientName || "An MCP Client"}</strong> is requesting access to the MCP server.</p>
+function securityHeaders(headers: Headers): Headers {
+  headers.set("Cache-Control", "no-store");
+  headers.set("X-Frame-Options", "DENY");
+  headers.set("X-Content-Type-Options", "nosniff");
+  headers.set("Referrer-Policy", "no-referrer");
+  headers.set(
+    "Content-Security-Policy",
+    "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+  );
+  return headers;
+}
 
-          <div class="client-info">
-            <p><strong>Client ID:</strong> ${clientInfo.clientId}</p>
-            ${clientInfo.clientUri ? `<p><strong>Website:</strong> <a href="${clientInfo.clientUri}" target="_blank">${clientInfo.clientUri}</a></p>` : ""}
-            <p><strong>Requested Scopes:</strong> ${oauthReqInfo.scope.join(", ") || "none"}</p>
-          </div>
-
-          <p>If you approve, this client will be able to:</p>
-          <ul>
-            <li>Access MCP tools on your behalf</li>
-            <li>Receive your authenticated user information</li>
-          </ul>
-
-          <form method="POST" action="/authorize">
-            <input type="hidden" name="state" value="${btoa(JSON.stringify(oauthReqInfo))}">
-            <div class="actions">
-              <button type="button" class="deny" onclick="window.history.back()">Cancel</button>
-              <button type="submit" class="approve">Approve</button>
-            </div>
-          </form>
-        </div>
-      </body>
-    </html>
-  `;
-
-  return c.html(approvalPage);
-});
-
-/**
- * POST /authorize - Handle authorization approval
- *
- * This endpoint is called when the user approves the authorization.
- * It completes the OAuth flow by creating a grant and redirecting back to the client.
- */
-app.post("/authorize", async (c) => {
-  const formData = await c.req.formData();
-  const state = formData.get("state");
-
-  if (!state || typeof state !== "string") {
-    return c.text("Missing state parameter", 400);
+app.get("/authorize", async (c) => {
+  if (!c.env.BRIDGE_PASSWORD) {
+    return c.text("The bridge owner has not configured BRIDGE_PASSWORD yet.", 503);
   }
 
   let oauthReqInfo: AuthRequest;
   try {
-    oauthReqInfo = JSON.parse(atob(state));
+    oauthReqInfo = await c.env.OAUTH_PROVIDER.parseAuthRequest(c.req.raw);
   } catch {
-    return c.text("Invalid state parameter", 400);
+    return c.text("Invalid OAuth authorization request.", 400);
   }
 
-  // For this demo, we'll use a static user ID
-  // In a real implementation, you would:
-  // 1. Have already authenticated the user (via external OAuth, session, etc.)
-  // 2. Use their actual user ID and profile information
-  const userId = "demo-user";
-  const userProfile = {
-    userId: "demo-user",
-    username: "Demo User",
-    email: "demo@example.com"
-  };
+  const clientInfo = await c.env.OAUTH_PROVIDER.lookupClient(oauthReqInfo.clientId);
+  if (!clientInfo) return c.text("Invalid OAuth client.", 400);
 
-  // Complete the authorization by creating a grant
+  const nonce = crypto.randomUUID();
+  await c.env.OAUTH_KV.put(
+    `authorize:${nonce}`,
+    JSON.stringify(oauthReqInfo),
+    { expirationTtl: 600 }
+  );
+
+  const clientName = escapeHtml(clientInfo.clientName || "ChatGPT");
+  const clientId = escapeHtml(clientInfo.clientId);
+  const requestedScopes = escapeHtml(oauthReqInfo.scope.join(", ") || "none");
+
+  const html = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Authorize ChatGPT to Claude</title>
+<style>
+body{font-family:system-ui,sans-serif;max-width:560px;margin:48px auto;padding:0 20px;line-height:1.5;color:#171717}
+main{border:1px solid #ddd;border-radius:14px;padding:28px}
+input{box-sizing:border-box;width:100%;padding:12px;border:1px solid #aaa;border-radius:8px;margin:8px 0 16px}
+button{padding:12px 18px;border:0;border-radius:8px;background:#171717;color:#fff;font-weight:600;cursor:pointer}
+small{color:#555;overflow-wrap:anywhere}
+</style>
+</head>
+<body><main>
+<h1>Authorize ChatGPT to Claude</h1>
+<p><strong>${clientName}</strong> is requesting permission to use the Claude bridge.</p>
+<p><small>Client ID: ${clientId}<br>Requested scopes: ${requestedScopes}</small></p>
+<p>Enter the bridge password set by the account owner to approve this connection.</p>
+<form method="POST" action="/authorize">
+<input type="hidden" name="nonce" value="${nonce}">
+<label for="password">Bridge password</label>
+<input id="password" name="password" type="password" autocomplete="current-password" required>
+<button type="submit">Approve connection</button>
+</form>
+</main></body></html>`;
+
+  const headers = securityHeaders(new Headers());
+  headers.append(
+    "Set-Cookie",
+    `mcp_auth_nonce=${nonce}; HttpOnly; Secure; SameSite=Lax; Path=/authorize; Max-Age=600`
+  );
+  return new Response(html, { headers: { ...Object.fromEntries(headers), "content-type": "text/html; charset=utf-8" } });
+});
+
+app.post("/authorize", async (c) => {
+  if (!c.env.BRIDGE_PASSWORD) {
+    return c.text("The bridge owner has not configured BRIDGE_PASSWORD yet.", 503);
+  }
+
+  const ip = c.req.header("CF-Connecting-IP") || "unknown";
+  const rateKey = `authorize-fail:${ip}`;
+  const attempts = Number((await c.env.OAUTH_KV.get(rateKey)) || "0");
+  if (attempts >= 8) {
+    return c.text("Too many failed attempts. Try again in 15 minutes.", 429);
+  }
+
+  const form = await c.req.formData();
+  const nonce = form.get("nonce");
+  const password = form.get("password");
+  const cookie = c.req.header("Cookie") || "";
+  const cookieNonce = cookie
+    .split(";")
+    .map((part) => part.trim())
+    .find((part) => part.startsWith("mcp_auth_nonce="))
+    ?.slice("mcp_auth_nonce=".length);
+
+  if (
+    typeof nonce !== "string" ||
+    !/^[0-9a-f-]{36}$/i.test(nonce) ||
+    cookieNonce !== nonce ||
+    typeof password !== "string" ||
+    password.length < 1 ||
+    password.length > 256
+  ) {
+    return c.text("Invalid or expired authorization request.", 400);
+  }
+
+  const stored = await c.env.OAUTH_KV.get(`authorize:${nonce}`);
+  if (!stored) return c.text("Authorization request expired. Return to ChatGPT and try again.", 400);
+
+  if (!(await constantTimeEqual(password, c.env.BRIDGE_PASSWORD))) {
+    await c.env.OAUTH_KV.put(rateKey, String(attempts + 1), { expirationTtl: 900 });
+    return c.text("Incorrect bridge password.", 401);
+  }
+
+  await c.env.OAUTH_KV.delete(`authorize:${nonce}`);
+  await c.env.OAUTH_KV.delete(rateKey);
+
+  let oauthReqInfo: AuthRequest;
+  try {
+    oauthReqInfo = JSON.parse(stored) as AuthRequest;
+  } catch {
+    return c.text("Stored authorization request is invalid.", 400);
+  }
+
+  const client = await c.env.OAUTH_PROVIDER.lookupClient(oauthReqInfo.clientId);
+  if (!client) return c.text("OAuth client is no longer registered.", 400);
+
   const { redirectTo } = await c.env.OAUTH_PROVIDER.completeAuthorization({
     request: oauthReqInfo,
-    userId: userId,
+    userId: "velst-owner",
     metadata: {
-      label: "MCP Server Access",
-      clientName:
-        (await c.env.OAUTH_PROVIDER.lookupClient(oauthReqInfo.clientId))
-          ?.clientName || "Unknown Client"
+      label: "Claude bridge access",
+      clientName: client.clientName || "ChatGPT"
     },
     scope: oauthReqInfo.scope,
-    props: userProfile
+    props: { username: "Velst owner" }
   });
 
-  // Redirect back to the client with the authorization code
-  return c.redirect(redirectTo, 302);
+  const headers = new Headers({ Location: redirectTo });
+  headers.append("Set-Cookie", "mcp_auth_nonce=; HttpOnly; Secure; SameSite=Lax; Path=/authorize; Max-Age=0");
+  headers.set("Cache-Control", "no-store");
+  return new Response(null, { status: 302, headers });
 });
 
-/**
- * GET / - Home page
- *
- * Shows information about the OAuth server
- */
-app.get("/", (c) => {
-  return c.html(`
-    <!DOCTYPE html>
-    <html>
-      <head>
-        <meta charset="UTF-8">
-        <meta name="viewport" content="width=device-width, initial-scale=1.0">
-        <title>MCP OAuth Server</title>
-        <style>
-          body {
-            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-            max-width: 800px;
-            margin: 50px auto;
-            padding: 20px;
-            line-height: 1.6;
-          }
-          h1 { color: #0070f3; }
-          .endpoint {
-            background: #f5f5f5;
-            padding: 10px;
-            border-radius: 4px;
-            margin: 10px 0;
-            font-family: monospace;
-          }
-        </style>
-      </head>
-      <body>
-        <h1>MCP OAuth Server</h1>
-        <p>This is an authenticated MCP server that uses OAuth 2.1 for authorization.</p>
-
-        <h2>Available Endpoints</h2>
-        <div class="endpoint">/mcp - MCP server endpoint (requires Bearer token)</div>
-        <div class="endpoint">/authorize - OAuth authorization endpoint</div>
-        <div class="endpoint">/token - OAuth token endpoint</div>
-        <div class="endpoint">/register - Client registration endpoint</div>
-        <div class="endpoint">/.well-known/oauth-authorization-server - OAuth metadata</div>
-
-        <h2>Getting Started</h2>
-        <p>To connect to this MCP server:</p>
-        <ol>
-          <li>Register your MCP client via the <code>/register</code> endpoint</li>
-          <li>Initiate the OAuth flow by redirecting to <code>/authorize</code></li>
-          <li>Exchange the authorization code for an access token at <code>/token</code></li>
-          <li>Use the access token to access the <code>/mcp</code> endpoint</li>
-        </ol>
-      </body>
-    </html>
-  `);
-});
+app.get("/", (c) =>
+  c.html(`<!doctype html><html><head><meta charset="utf-8"><title>Claude MCP Bridge</title></head>
+<body><h1>Claude MCP Bridge</h1><p>OAuth-protected MCP endpoint: <code>/mcp</code></p><p>Authorization: <code>/authorize</code></p></body></html>`)
+);
 
 export { app as AuthHandler };
