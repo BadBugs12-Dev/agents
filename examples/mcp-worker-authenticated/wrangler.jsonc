@@ -4,8 +4,8 @@
   "compatibility_date": "2026-06-11",
   "compatibility_flags": ["nodejs_compat"],
   "main": "src/server.ts",
-  // The URL MCP clients connect to. Set it to your deployed URL, for example
-  // https://mcp-worker-authenticated.<your-subdomain>.workers.dev/mcp
+  // The URL MCP clients connect to. Update this to the deployed Worker URL
+  // before connecting ChatGPT.
   "vars": {
     "MCP_RESOURCE": "http://localhost:5173/mcp"
   },
@@ -16,7 +16,7 @@
   "kv_namespaces": [
     {
       "binding": "OAUTH_KV",
-      "id": "your-kv-namespace-id"
+      "id": "4f918b3be79a49c396fe6c0f2602aa8f"
     }
   ]
 }
