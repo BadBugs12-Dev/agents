@@ -5,29 +5,90 @@ import { z } from "zod";
 import { OAuthProvider } from "@cloudflare/workers-oauth-provider";
 import { AuthHandler } from "./auth-handler";
 
+interface AppEnv extends Env {
+  ANTHROPIC_API_KEY: string;
+  BRIDGE_PASSWORD: string;
+  ANTHROPIC_MODEL?: string;
+}
+
 function createServer() {
   const server = new McpServer({
-    name: "Authenticated MCP Server",
+    name: "ChatGPT to Claude",
     version: "1.0.0"
   });
 
   server.registerTool(
-    "hello",
+    "ask_claude",
     {
-      description: "Returns a greeting message",
-      inputSchema: { name: z.string().optional() }
+      description:
+        "Send a question to Anthropic Claude and return Claude's response. Use this when the user explicitly asks to ask Claude or wants an independent Claude opinion.",
+      inputSchema: {
+        question: z.string().min(1).max(20000).describe("The exact question to send to Claude.")
+      }
     },
-    async ({ name }) => {
-      const auth = getMcpAuthContext();
-      const username = auth?.props?.username as string | undefined;
+    async ({ question }) => {
+      const appEnv = env as unknown as AppEnv;
+
+      if (!appEnv.ANTHROPIC_API_KEY) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: "Claude is not configured yet: the ANTHROPIC_API_KEY secret is missing." }]
+        };
+      }
+
+      let response: Response;
+      try {
+        response = await fetch("https://api.anthropic.com/v1/messages", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-api-key": appEnv.ANTHROPIC_API_KEY,
+            "anthropic-version": "2023-06-01"
+          },
+          body: JSON.stringify({
+            model: appEnv.ANTHROPIC_MODEL || "claude-sonnet-5-5",
+            max_tokens: 3072,
+            system:
+              "You are Claude, answering a question relayed from a user through an MCP connection. Answer the question directly and honestly. Do not claim to be ChatGPT. If uncertain, say so. The user wants your actual answer, not a summary of what another assistant might say.",
+            messages: [{ role: "user", content: question }]
+          }),
+          signal: AbortSignal.timeout(60000)
+        });
+      } catch {
+        return {
+          isError: true,
+          content: [{ type: "text", text: "Could not reach the Claude API. Check the Worker network request and try again." }]
+        };
+      }
+
+      const payload = (await response.json().catch(() => ({}))) as {
+        content?: Array<{ type?: string; text?: string }>;
+        error?: { message?: string };
+      };
+
+      if (!response.ok) {
+        const message = payload.error?.message || `Anthropic API returned HTTP ${response.status}.`;
+        return {
+          isError: true,
+          content: [{ type: "text", text: `Claude API error: ${message}` }]
+        };
+      }
+
+      const answer = (payload.content || [])
+        .filter((block) => block.type === "text" && typeof block.text === "string")
+        .map((block) => block.text)
+        .join("\n\n")
+        .trim();
+
+      if (!answer) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: "Claude returned no text response." }]
+        };
+      }
 
       return {
-        content: [
-          {
-            text: `Hello, ${name ?? username ?? "World"}!`,
-            type: "text"
-          }
-        ]
+        content: [{ type: "text", text: answer }]
       };
     }
   );
@@ -35,37 +96,23 @@ function createServer() {
   server.registerTool(
     "whoami",
     {
-      description: "Returns information about the authenticated user"
+      description: "Check which ChatGPT client is authorized to use this Claude bridge."
     },
     async (context) => {
       const auth = getMcpAuthContext();
-
-      if (!auth) {
-        return {
-          content: [
-            {
-              text: "No authentication context available",
-              type: "text"
-            }
-          ]
-        };
-      }
-
       return {
         content: [
           {
+            type: "text",
             text: JSON.stringify(
               {
-                userId: auth.props?.userId,
-                username: auth.props?.username,
-                email: auth.props?.email,
+                username: auth?.props?.username,
                 clientId: context.http?.authInfo?.clientId,
                 scopes: context.http?.authInfo?.scopes
               },
               null,
               2
-            ),
-            type: "text"
+            )
           }
         ]
       };
@@ -81,15 +128,12 @@ const oauthProvider = new OAuthProvider<Env>({
   authorizeEndpoint: "/authorize",
   tokenEndpoint: "/oauth/token",
   clientRegistrationEndpoint: "/oauth/register",
-
   apiRoute: "/mcp",
-  // OAuthProvider needs an object with a fetch method, not a function.
   apiHandler: {
     fetch(request: Request, env: Env, ctx: ExecutionContext) {
       return mcpHandler(request, env, ctx);
     }
   },
-
   defaultHandler: {
     async fetch(request: Request, env: Env, ctx: ExecutionContext) {
       return AuthHandler.fetch(
@@ -99,20 +143,15 @@ const oauthProvider = new OAuthProvider<Env>({
       );
     }
   },
-
-  // The URL MCP clients connect to. Every token is bound to it.
   resourceMetadata: { resource: env.MCP_RESOURCE }
 });
 
 export default {
   fetch(request: Request, env: Env, ctx: ExecutionContext) {
-    // Tokens only work on the origin in MCP_RESOURCE. If it still points at
-    // localhost after a deploy, say so instead of failing every MCP request
-    // with an audience error.
     const origin = new URL(request.url).origin;
     if (origin !== new URL(env.MCP_RESOURCE).origin) {
       return new Response(
-        `MCP_RESOURCE is ${env.MCP_RESOURCE}, but this Worker is served from ${origin}. Set MCP_RESOURCE in wrangler.jsonc to ${origin}/mcp and deploy again.`,
+        `MCP_RESOURCE is ${env.MCP_RESOURCE}, but this Worker is served from ${origin}. Update MCP_RESOURCE to ${origin}/mcp and redeploy.`,
         { status: 500 }
       );
     }
