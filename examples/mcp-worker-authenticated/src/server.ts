@@ -42,7 +42,7 @@ function createServer() {
             "anthropic-version": "2023-06-01"
           },
           body: JSON.stringify({
-            model: appEnv.ANTHROPIC_MODEL || "claude-sonnet-5",
+            model: appEnv.ANTHROPIC_MODEL || "claude-sonnet-5-5",
             max_tokens: 3072,
             system:
               "You are Claude, answering a question relayed from a user through an MCP connection. Answer the question directly and honestly. Do not claim to be ChatGPT. If uncertain, say so. The user wants your actual answer, not a summary of what another assistant might say.",
