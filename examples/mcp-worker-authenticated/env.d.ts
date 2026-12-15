@@ -17,7 +17,7 @@ interface Env extends __BaseEnv_Env {}
 type StringifyValues<EnvType extends Record<string, unknown>> = {
   [Binding in keyof EnvType]: EnvType[Binding] extends string
     ? string
-    : Binding;
+    : EnvType[Binding];
 };
 declare namespace NodeJS {
   interface ProcessEnv extends StringifyValues<
